@@ -90,14 +90,92 @@ function normalizeDuration(raw) {
     : `${minutes}:${pad(remainder)}`;
 }
 
+function toItem(source, index, fields) {
+  const published = fields.rawDate ? new Date(fields.rawDate) : null;
+  const validDate = published && !Number.isNaN(published.getTime());
+
+  if (
+    source.category === "Podcast" &&
+    (!validDate || published.getTime() > Date.now())
+  ) {
+    return null;
+  }
+
+  return {
+    id: fields.id || fields.link || `${source.name}-${index}`,
+    title: fields.title || "(untitled)",
+    link: fields.link || "",
+    sourceName: source.name,
+    category: source.category,
+    publishedAt: validDate ? published.toISOString() : new Date().toISOString(),
+    duration:
+      source.category === "Podcast" ? normalizeDuration(fields.rawDuration) : "",
+  };
+}
+
+function mapXmlItems(feed, source) {
+  return (feed.items || [])
+    .slice(0, config.itemLimit || 6)
+    .map((entry, index) =>
+      toItem(source, index, {
+        id: entry.guid || entry.id,
+        title: entry.title,
+        link: entry.link,
+        rawDate: entry.isoDate || entry.pubDate || entry.published || entry.updated,
+        rawDuration: entry.itunesDuration || entry.duration,
+      })
+    )
+    .filter(Boolean);
+}
+
+/* rss2json returns "YYYY-MM-DD HH:MM:SS" (UTC); make it ISO so Date parses it
+   unambiguously. Any other format is passed through untouched. */
+function parseJsonDate(value) {
+  const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/.exec(String(value || ""));
+  return match ? `${match[1]}T${match[2]}Z` : value;
+}
+
+function mapJsonItems(data, source) {
+  return (data.items || [])
+    .slice(0, config.itemLimit || 6)
+    .map((entry, index) =>
+      toItem(source, index, {
+        id: entry.guid,
+        title: entry.title,
+        link: entry.link,
+        rawDate: parseJsonDate(entry.pubDate),
+        rawDuration: entry.itunes && entry.itunes.duration,
+      })
+    )
+    .filter(Boolean);
+}
+
+async function loadItems(source) {
+  if (source.format === "json") {
+    const body = await downloadXml(source.rss_url);
+    let data;
+    try {
+      data = JSON.parse(body);
+    } catch (error) {
+      throw new Error("Feed service returned invalid JSON");
+    }
+    if (data.status && data.status !== "ok") {
+      throw new Error(data.message || "Feed service error");
+    }
+    return mapJsonItems(data, source);
+  }
+  const xml = await downloadXml(source.rss_url);
+  const feed = await parser.parseString(xml);
+  return mapXmlItems(feed, source);
+}
+
 async function fetchSource(source) {
-  let feed;
   let lastError;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const xml = await downloadXml(source.rss_url);
-      feed = await parser.parseString(xml);
-      break;
+      const items = await loadItems(source);
+      if (!items.length) throw new Error("No published items found");
+      return items;
     } catch (error) {
       lastError = error;
       if (attempt === 0) {
@@ -105,39 +183,7 @@ async function fetchSource(source) {
       }
     }
   }
-  if (!feed) throw lastError;
-
-  const items = (feed.items || [])
-    .slice(0, config.itemLimit || 6)
-    .map((entry, index) => {
-      const rawDate = entry.isoDate || entry.pubDate || entry.published || entry.updated;
-      const published = rawDate ? new Date(rawDate) : null;
-      const validDate = published && !Number.isNaN(published.getTime());
-
-      if (
-        source.category === "Podcast" &&
-        (!validDate || published.getTime() > Date.now())
-      ) {
-        return null;
-      }
-
-      return {
-        id: entry.guid || entry.id || entry.link || `${source.name}-${index}`,
-        title: entry.title || "(untitled)",
-        link: entry.link || "",
-        sourceName: source.name,
-        category: source.category,
-        publishedAt: validDate ? published.toISOString() : new Date().toISOString(),
-        duration:
-          source.category === "Podcast"
-            ? normalizeDuration(entry.itunesDuration || entry.duration)
-            : "",
-      };
-    })
-    .filter(Boolean);
-
-  if (!items.length) throw new Error("No published items found");
-  return items;
+  throw lastError;
 }
 
 async function main() {
